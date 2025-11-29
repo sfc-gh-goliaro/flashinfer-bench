@@ -4,29 +4,30 @@ from typing import Any, Callable, Dict, List
 
 import torch
 
-from flashinfer_bench.apply import apply
+# from flashinfer_bench.apply import apply  # Moved to function scope to avoid circular import
 from flashinfer_bench.integration.flashinfer.common import pick_sm_scale_mla, write_back_outputs
 from flashinfer_bench.integration.patch_manager import PatchSpec
 from flashinfer_bench.integration.utils import ArgBinder, ContextStore
 
 
-def _decode_def_name(q_nope, q_pe, ckv_cache, kpe_cache, kv_indptr, kv_indices, sm_scale):
-    # h16_ckv512_kpe64_ps1
-    return f"mla_paged_decode_h{q_nope.shape[1]}_ckv{q_nope.shape[2]}_kpe{q_pe.shape[2]}_ps1"
+def _decode_def_name(q_nope, q_pe, ckv_cache, kpe_cache, kv_indptr, kv_indices, sm_scale, page_size):
+    # h16_ckv512_kpe64_ps{page_size}
+    return f"mla_paged_decode_h{q_nope.shape[1]}_ckv{q_nope.shape[2]}_kpe{q_pe.shape[2]}_ps{page_size}"
 
 
 def _prefill_def_name(
-    q_nope, q_pe, ckv_cache, kpe_cache, qo_indptr, kv_indptr, kv_indices, sm_scale
+    q_nope, q_pe, ckv_cache, kpe_cache, qo_indptr, kv_indptr, kv_indices, sm_scale, page_size, causal
 ):
+    causal_str = "_causal" if causal else ""
     return (
-        f"mla_paged_prefill_causal_h{q_nope.shape[1]}_ckv{q_nope.shape[2]}_kpe{q_pe.shape[2]}_ps1"
+        f"mla_paged_prefill{causal_str}_h{q_nope.shape[1]}_ckv{q_nope.shape[2]}_kpe{q_pe.shape[2]}_ps{page_size}"
     )
 
 
 class MLAPagedAdapter:
     """Adapter for flashinfer.mla.BatchMLAPagedAttentionWrapper(plan+run).
     - Detects decode vs (incremental) prefill by comparing qo_indptr vs q_nope batch size.
-    - Covers page_size=1 only.
+    - Supports any page_size.
     """
 
     def __init__(self) -> None:
@@ -92,17 +93,12 @@ class MLAPagedAdapter:
                 out_buf = bound.get("out", None)
                 lse_buf = bound.get("lse", None)
 
-                # Compatibility checks
-                if not ctx.get("causal", False):
-                    return orig(inst, *args, **kwargs)
-                if ctx.get("page_size", None) != 1:
-                    return orig(inst, *args, **kwargs)
-
                 H = ctx.get("num_heads", None)
                 D_ckv = ctx.get("head_dim_ckv", None)
                 D_kpe = ctx.get("head_dim_kpe", None)
-                if (H, D_ckv, D_kpe) != (16, 512, 64):
-                    return orig(inst, *args, **kwargs)
+                page_size = ctx.get("page_size", 1)
+                causal = ctx.get("causal", False)
+                
                 if (
                     q_nope.dim() != 3
                     or q_nope.shape[1] != H
@@ -127,22 +123,6 @@ class MLAPagedAdapter:
                 sm_scale = ctx.get("sm_scale")
 
                 if is_decode:
-                    def_name = _decode_def_name(
-                        q_nope, q_pe, ckv_cache, kpe_cache, kv_indptr, kv_indices, sm_scale
-                    )
-                else:
-                    def_name = _prefill_def_name(
-                        q_nope,
-                        q_pe,
-                        ckv_cache,
-                        kpe_cache,
-                        qo_indptr,
-                        kv_indptr,
-                        kv_indices,
-                        sm_scale,
-                    )
-
-                if is_decode:
                     rk: Dict[str, Any] = {
                         "q_nope": q_nope,
                         "q_pe": q_pe,
@@ -151,6 +131,7 @@ class MLAPagedAdapter:
                         "kv_indptr": kv_indptr,
                         "kv_indices": kv_indices,
                         "sm_scale": sm_scale,
+                        "page_size": page_size,
                     }
                 else:
                     rk = {
@@ -162,12 +143,20 @@ class MLAPagedAdapter:
                         "kv_indptr": kv_indptr,
                         "kv_indices": kv_indices,
                         "sm_scale": sm_scale,
+                        "page_size": page_size,
+                        "causal": causal,
                     }
 
                 def _fb(**_rk):
                     return orig(inst, *args, **kwargs)
 
-                ret = apply(def_name, runtime_kwargs=rk, fallback=_fb)
+                # Import apply here to avoid circular import
+                from flashinfer_bench.apply import apply
+                
+                if is_decode:
+                    ret = apply(_decode_def_name, runtime_kwargs=rk, fallback=_fb)
+                else:
+                    ret = apply(_prefill_def_name, runtime_kwargs=rk, fallback=_fb)
 
                 output = None
                 lse = None

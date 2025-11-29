@@ -4,7 +4,7 @@ from typing import Any, Callable, Dict, List
 
 import torch
 
-from flashinfer_bench.apply import apply
+# from flashinfer_bench.apply import apply  # Moved to function scope to avoid circular import
 from flashinfer_bench.integration.patch_manager import PatchSpec
 from flashinfer_bench.integration.utils import ArgBinder
 
@@ -46,6 +46,7 @@ class RMSNormAdapter:
                 return orig(*args, **kwargs)
 
             def_name = _def_name_resolver(weight)
+            
             rk: Dict[str, Any] = {
                 "hidden_states": input_tensor,
                 "residual": residual,
@@ -55,6 +56,8 @@ class RMSNormAdapter:
             def _fb(**_rk):
                 return orig(*args, **kwargs)
 
+            # Import apply here to avoid circular import
+            from flashinfer_bench.apply import apply
             ret = apply(def_name, runtime_kwargs=rk, fallback=_fb)
             return ret
 

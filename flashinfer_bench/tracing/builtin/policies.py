@@ -144,7 +144,6 @@ class KeepFirstByAxesPolicy:
 
 
 class AttentionFilterPolicy:
-    # This policy is not done and not need to be tested yet.
     """Deduplicate by average sequence length computed from indptr tensors.
 
     This policy implements two-stage bucketing:
@@ -164,27 +163,46 @@ class AttentionFilterPolicy:
         self.seen_counts: Dict[Hashable, int] = {}
         self.entries: List[WorkloadEntry] = []
 
-    def _get_axes_key(self, entry: WorkloadEntry) -> Dict[str, Any]:
-        """Convert axes to a hashable key."""
+    def _get_axes_key(self, entry: WorkloadEntry) -> Hashable:
+        """Convert axes to a hashable key.
+        
+        Supports both old-style axis names (num_pages, len_indptr, num_kv_indices)
+        and new-style axis names (N, B1, I, T).
+        """
         axes = entry.axes.copy()
+        
+        # Try old-style names first
         num_pages = axes.pop("num_pages", None)
         total_q = axes.pop("total_q", None)
         len_indptr = axes.pop("len_indptr", None)
         num_kv_indices = axes.pop("num_kv_indices", None)
+        
+        # Fall back to new-style names
+        if num_pages is None:
+            num_pages = axes.pop("N", None)
+        if total_q is None:
+            total_q = axes.pop("T", None)
+        if len_indptr is None:
+            len_indptr = axes.pop("B1", None)
+        if num_kv_indices is None:
+            num_kv_indices = axes.pop("I", None)
+        
+        # Also pop B (batch size) if present - it's related to B1
+        axes.pop("B", None)
 
+        # If we don't have the required axes, fall back to simple axes-based key
         if num_pages is None or len_indptr is None or num_kv_indices is None:
-            logger.error(
-                f"No num_pages or len_indptr or num_kv_indices found in workload entry for {entry.def_name}"
-            )
-            return
+            # Fall back to KeepFirstByAxesPolicy behavior
+            return tuple(sorted(entry.axes.items()))
 
         # Calculate average key-value length
-        avg_kv_len = int(round(num_kv_indices / (len_indptr - 1)))
+        batch_size = max(1, len_indptr - 1)  # len_indptr = batch_size + 1
+        avg_kv_len = int(round(num_kv_indices / batch_size))
         axes["avg_kv_len"] = avg_kv_len
 
         # Calculate average query length
         if total_q is not None:
-            axes["avg_q_len"] = int(round(total_q / (len_indptr - 1)))
+            axes["avg_q_len"] = int(round(total_q / batch_size))
         else:
             # Decode workload: avg_q_len == 1
             axes["avg_q_len"] = 1

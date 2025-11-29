@@ -4,7 +4,8 @@ from typing import Any, Callable, Dict, List
 
 import torch
 
-from flashinfer_bench.apply import apply
+# Import apply inside functions to avoid circular import
+# from flashinfer_bench.apply import apply
 from flashinfer_bench.integration.flashinfer.common import (
     infer_kv_layout_from_args,
     infer_paged_kv_layout_from_tensors,
@@ -16,13 +17,13 @@ from flashinfer_bench.integration.patch_manager import PatchSpec
 from flashinfer_bench.integration.utils import ArgBinder, ContextStore
 
 
-def _def_name_resolver(q, k_cache, v_cache, kv_indptr, kv_indices, sm_scale):
-    return f"gqa_paged_decode_h{q.shape[1]}_kv{k_cache.shape[2]}_d{q.shape[2]}_ps1"
+def _def_name_resolver(q, k_cache, v_cache, kv_indptr, kv_indices, sm_scale, page_size):
+    return f"gqa_paged_decode_h{q.shape[1]}_kv{k_cache.shape[2]}_d{q.shape[2]}_ps{page_size}"
 
 
 class GQAPagedDecodeAdapter:
     """Adapter for flashinfer BatchDecodeWithPagedKVCacheWrapper(plan+run).
-    Covers page_size=1 only.
+    Supports any page_size.
     """
 
     def __init__(self) -> None:
@@ -82,13 +83,11 @@ class GQAPagedDecodeAdapter:
                 out_buf = bound.get("out", None)
                 lse_buf = bound.get("lse", None)
 
-                # Compatibility checks
-                if ctx.get("page_size", None) != 1:
-                    return orig(inst, *args, **kwargs)
-
                 num_qo_heads = ctx.get("num_qo_heads", None)
                 num_kv_heads = ctx.get("num_kv_heads", None)
                 head_dim = ctx.get("head_dim", None)
+                page_size = ctx.get("page_size", 1)
+                
                 if q.dim() != 3 or q.shape[1] != num_qo_heads or q.shape[2] != head_dim:
                     return orig(inst, *args, **kwargs)
 
@@ -112,11 +111,14 @@ class GQAPagedDecodeAdapter:
                     "kv_indptr": ctx["kv_indptr"],
                     "kv_indices": ctx["kv_indices"],
                     "sm_scale": sm_scale,
+                    "page_size": page_size,
                 }
 
                 def _fb(**_rk):
                     return orig(inst, *args, **kwargs)
 
+                # Import apply here to avoid circular import
+                from flashinfer_bench.apply import apply
                 ret = apply(_def_name_resolver, runtime_kwargs=rk, fallback=_fb)
 
                 output = None

@@ -4,7 +4,7 @@ from typing import Any, Callable, Dict, List
 
 import torch
 
-from flashinfer_bench.apply import apply
+# from flashinfer_bench.apply import apply  # Moved to function scope to avoid circular import
 from flashinfer_bench.integration.flashinfer.common import (
     infer_kv_layout_from_args,
     infer_ragged_kv_layout_from_tensors,
@@ -16,13 +16,14 @@ from flashinfer_bench.integration.patch_manager import PatchSpec
 from flashinfer_bench.integration.utils import ArgBinder, ContextStore
 
 
-def _def_name_resolver(q, k, v, qo_indptr, kv_indptr, sm_scale):
-    return f"gqa_ragged_prefill_causal_h{q.shape[1]}_kv{k.shape[1]}_d{q.shape[2]}"
+def _def_name_resolver(q, k, v, qo_indptr, kv_indptr, sm_scale, causal):
+    causal_str = "_causal" if causal else ""
+    return f"gqa_ragged_prefill{causal_str}_h{q.shape[1]}_kv{k.shape[1]}_d{q.shape[2]}"
 
 
 class RaggedPrefillAdapter:
     """Adapter for flashinfer BatchPrefillWithRaggedKVCacheWrapper(plan+run).
-    Only covers causal=True. Used by both GQA and MLA ragged prefill.
+    Supports both causal and non-causal modes. Used by both GQA and MLA ragged prefill.
     """
 
     def __init__(self) -> None:
@@ -83,13 +84,10 @@ class RaggedPrefillAdapter:
                 out_buf = bound.get("out", None)
                 lse_buf = bound.get("lse", None)
 
-                # Only causal supported by captured kernels
-                if not ctx.get("causal", False):
-                    return orig(inst, *args, **kwargs)
-
                 num_qo_heads = ctx.get("num_qo_heads", None)
                 num_kv_heads = ctx.get("num_kv_heads", None)
                 head_dim = ctx.get("head_dim", None)
+                causal = ctx.get("causal", False)
 
                 # Validate shapes
                 if q.dim() != 3 or q.shape[1] != num_qo_heads or q.shape[2] != head_dim:
@@ -113,11 +111,14 @@ class RaggedPrefillAdapter:
                     "qo_indptr": ctx["qo_indptr"],
                     "kv_indptr": ctx["kv_indptr"],
                     "sm_scale": sm_scale,
+                    "causal": causal,
                 }
 
                 def _fb(**_rk):
                     return orig(inst, *args, **kwargs)
 
+                # Import apply here to avoid circular import
+                from flashinfer_bench.apply import apply
                 ret = apply(_def_name_resolver, runtime_kwargs=rk, fallback=_fb)
 
                 output = None

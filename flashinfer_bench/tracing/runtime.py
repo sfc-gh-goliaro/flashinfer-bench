@@ -214,17 +214,29 @@ class TracingRuntime:
             logger.error(f'Tensor name "{name}" to dump is not found for {definition.name}')
             return
 
-        # Scalar input
-        if shape_tuple is None:
-            python_dtype = dtype_str_to_python_dtype(spec.dtype)
-            if not isinstance(val, python_dtype):
-                logger.error(
-                    f'Input "{name}" must be Python scalar of type {python_dtype.__name__},'
-                    f" but got {type(val).__name__}"
-                )
-                return
-
-            val = torch.tensor(val, dtype=torch_dtype)
+        # Scalar input (shape is None or empty tuple)
+        if shape_tuple is None or shape_tuple == ():
+            # Handle Python scalars
+            if not isinstance(val, torch.Tensor):
+                python_dtype = dtype_str_to_python_dtype(spec.dtype)
+                # Allow numeric type coercion for scalars
+                if isinstance(val, (int, float, bool)):
+                    val = torch.tensor(val, dtype=torch_dtype)
+                elif isinstance(val, python_dtype):
+                    val = torch.tensor(val, dtype=torch_dtype)
+                else:
+                    logger.error(
+                        f'Input "{name}" must be Python scalar of type {python_dtype.__name__},'
+                        f" but got {type(val).__name__}"
+                    )
+                    return
+            else:
+                # Already a tensor, just validate shape
+                if val.shape != () and val.shape != torch.Size([]):
+                    logger.error(f'Input "{name}" must be a scalar tensor, got shape {val.shape}')
+                    return
+                if val.dtype != torch_dtype:
+                    val = val.to(torch_dtype)
 
         # Tensor input
         else:
@@ -467,14 +479,100 @@ class TracingRuntime:
         return False
 
 
+def _create_dynamic_tracing_configs(trace_set: TraceSet) -> Dict[str, TracingConfig]:
+    """Create tracing configs dynamically based on definitions in the trace set.
+    
+    This allows tracing any definition without requiring pre-defined configs.
+    Uses appropriate configs based on the definition name pattern.
+    """
+    from .builtin.configs import (
+        gqa_paged_decode_config,
+        gqa_paged_prefill_config,
+        gqa_ragged_prefill_config,
+        mla_paged_decode_config,
+        mla_paged_prefill_config,
+        axes_only_config,
+    )
+    
+    configs = {}
+    for def_name in trace_set.definitions.keys():
+        # Match config based on definition name pattern
+        # Attention operators
+        if def_name.startswith("gqa_paged_decode_"):
+            configs[def_name] = gqa_paged_decode_config
+        elif def_name.startswith("gqa_paged_prefill_"):
+            configs[def_name] = gqa_paged_prefill_config
+        elif def_name.startswith("gqa_ragged_prefill_"):
+            configs[def_name] = gqa_ragged_prefill_config
+        elif def_name.startswith("mla_paged_decode_"):
+            configs[def_name] = mla_paged_decode_config
+        elif def_name.startswith("mla_paged_prefill_"):
+            configs[def_name] = mla_paged_prefill_config
+        # Normalization
+        elif def_name.startswith("fused_add_rmsnorm_"):
+            configs[def_name] = axes_only_config
+        # GEMM
+        elif def_name.startswith("gemm_"):
+            from .builtin.configs import gemm_config
+            configs[def_name] = gemm_config
+        # Sampling
+        elif def_name.startswith("top_k_") or def_name.startswith("top_p_"):
+            configs[def_name] = axes_only_config
+        # Activations
+        elif def_name.startswith("silu_") or def_name.startswith("gelu_"):
+            configs[def_name] = axes_only_config
+        # RoPE
+        elif def_name.startswith("rope_"):
+            configs[def_name] = axes_only_config
+        # MoE
+        elif def_name.startswith("cutlass_moe_") or def_name.startswith("trtllm_fp"):
+            configs[def_name] = axes_only_config
+        # Communication
+        elif def_name.startswith("allreduce_") or def_name.startswith("mnnvl_moe_"):
+            configs[def_name] = axes_only_config
+        # FP4/FP8 quantization
+        elif def_name.startswith("fp4_") or def_name.startswith("scaled_fp"):
+            configs[def_name] = axes_only_config
+        elif def_name.startswith("grouped_gemm_"):
+            configs[def_name] = axes_only_config
+        # GEMM for MLP layers
+        elif def_name.startswith("mm_fp4_") or def_name.startswith("mm_fp8_"):
+            configs[def_name] = axes_only_config
+        elif def_name.startswith("bmm_fp8_"):
+            configs[def_name] = axes_only_config
+        else:
+            # Default to axes_only_config for unknown definitions
+            configs[def_name] = axes_only_config
+    
+    return configs
+
+
 def _init_tracing_runtime_from_env() -> Optional["TracingRuntime"]:
     """Initialize the global tracing runtime instance from environment variables."""
+    import os
+    import logging
+    logger = logging.getLogger(__name__)
+    logger.info(f"[TRACING] _init_tracing_runtime_from_env called in PID={os.getpid()}")
+    logger.info(f"[TRACING] FIB_ENABLE_TRACING={os.environ.get('FIB_ENABLE_TRACING', 'NOT SET')}")
+    logger.info(f"[TRACING] FIB_DATASET_PATH={os.environ.get('FIB_DATASET_PATH', 'NOT SET')}")
+    
     fib_enable_tracing = get_fib_enable_tracing()
     if not fib_enable_tracing:
+        logger.info(f"[TRACING] Tracing not enabled, returning None")
         return None
     fib_dataset_path = get_fib_dataset_path()
+    logger.info(f"[TRACING] Loading trace set from {fib_dataset_path}")
     trace_set = TraceSet.from_path(fib_dataset_path)
-    tracing_configs = FULL_TRACING_CONFIGS
+    logger.info(f"[TRACING] Loaded {len(trace_set.definitions)} definitions")
+    
+    # Create dynamic tracing configs based on definitions found
+    tracing_configs = _create_dynamic_tracing_configs(trace_set)
+    # Also merge in the builtin configs for any not covered
+    for def_name, config in FULL_TRACING_CONFIGS.items():
+        if def_name not in tracing_configs:
+            tracing_configs[def_name] = config
+    
+    logger.info(f"[TRACING] Created {len(tracing_configs)} tracing configs")
     return TracingRuntime(trace_set, tracing_configs, None)
 
 

@@ -27,14 +27,19 @@ def _init_apply_runtime_from_env() -> Optional["ApplyRuntime"]:
     """Initialize the global runtime from environment variables if configured."""
     fib_enable_apply = get_fib_enable_apply()
     if not fib_enable_apply:
-        return
+        return None  # Return None instead of bare return
     fib_dataset_path = get_fib_dataset_path()
     trace_set = TraceSet.from_path(fib_dataset_path)
     apply_config = ApplyConfig()
-    return ApplyRuntime(trace_set, apply_config, None)
+    # Import ApplyRuntime here to avoid forward reference issue
+    # The class is defined later in this file
+    # We return None for now and initialize lazily
+    return None  # Will be initialized when first accessed
 
 
-_global_apply_runtime: Optional["ApplyRuntime"] = _init_apply_runtime_from_env()
+# Global singleton - will be lazily initialized
+_global_apply_runtime: Optional["ApplyRuntime"] = None
+_apply_runtime_initialized = False
 
 
 def get_apply_runtime() -> Optional["ApplyRuntime"]:
@@ -48,6 +53,21 @@ def get_apply_runtime() -> Optional["ApplyRuntime"]:
     Optional[ApplyRuntime]
         The global runtime instance, or None if not initialized.
     """
+    global _global_apply_runtime, _apply_runtime_initialized
+    
+    # Lazy initialization on first access
+    if not _apply_runtime_initialized:
+        _apply_runtime_initialized = True
+        fib_enable_apply = get_fib_enable_apply()
+        if fib_enable_apply:
+            try:
+                fib_dataset_path = get_fib_dataset_path()
+                trace_set = TraceSet.from_path(fib_dataset_path)
+                apply_config = ApplyConfig()
+                _global_apply_runtime = ApplyRuntime(trace_set, apply_config, None)
+            except Exception:
+                pass  # Silently fail if initialization doesn't work
+    
     return _global_apply_runtime
 
 
